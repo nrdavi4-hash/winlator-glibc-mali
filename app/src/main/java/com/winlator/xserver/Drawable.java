@@ -1,3 +1,4 @@
+
 package com.winlator.xserver;
 
 import android.graphics.Bitmap;
@@ -11,13 +12,17 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 public class Drawable extends XResource {
+
     public final short width;
     public final short height;
     public final Visual visual;
+
     private Texture texture = new Texture();
     private ByteBuffer data;
+
     private Runnable onDrawListener;
     private Callback<Drawable> onDestroyListener;
+
     public final Object renderLock = new Object();
 
     static {
@@ -26,15 +31,45 @@ public class Drawable extends XResource {
 
     public Drawable(int id, int width, int height, Visual visual) {
         super(id);
-        this.width = (short)width;
-        this.height = (short)height;
+
+        if (width <= 0 || height <= 0 ||
+                width > Short.MAX_VALUE ||
+                height > Short.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    "Invalid Drawable dimensions"
+            );
+        }
+
+        long bufferSize = (long) width * height * 4L;
+
+        if (bufferSize > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    "Drawable buffer too large"
+            );
+        }
+
+        this.width = (short) width;
+        this.height = (short) height;
         this.visual = visual;
-        this.data = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.LITTLE_ENDIAN);
+
+        this.data = ByteBuffer.allocateDirect((int) bufferSize)
+                .order(ByteOrder.LITTLE_ENDIAN);
     }
 
     public static Drawable fromBitmap(Bitmap bitmap) {
-        Drawable drawable = new Drawable(0, bitmap.getWidth(), bitmap.getHeight(), null);
+        if (bitmap == null || bitmap.isRecycled()) {
+            throw new IllegalArgumentException("Invalid Bitmap");
+        }
+
+        Drawable drawable = new Drawable(
+                0,
+                bitmap.getWidth(),
+                bitmap.getHeight(),
+                null
+        );
+
         fromBitmap(bitmap, drawable.data);
+
         return drawable;
     }
 
@@ -43,20 +78,56 @@ public class Drawable extends XResource {
     }
 
     public void setTexture(Texture texture) {
-        if (texture instanceof GPUImage) data = ((GPUImage)texture).getVirtualData();
-        this.texture = texture;
+        if (texture == null) {
+            throw new IllegalArgumentException("Texture cannot be null");
+        }
+
+        synchronized (renderLock) {
+            if (texture instanceof GPUImage) {
+                ByteBuffer virtualData =
+                        ((GPUImage) texture).getVirtualData();
+
+                if (virtualData == null) {
+                    throw new IllegalStateException(
+                            "GPUImage buffer is unavailable"
+                    );
+                }
+
+                data = virtualData;
+            }
+
+            this.texture = texture;
+        }
     }
 
     public ByteBuffer getData() {
-        return data;
+        synchronized (renderLock) {
+            return data;
+        }
     }
 
     public void setData(ByteBuffer data) {
-        this.data = data;
+        if (data == null || !data.isDirect()) {
+            throw new IllegalArgumentException(
+                    "A direct ByteBuffer is required"
+            );
+        }
+
+        synchronized (renderLock) {
+            this.data = data;
+        }
     }
 
     private short getStride() {
-        return texture instanceof GPUImage ? ((GPUImage)texture).getStride() : width;
+        if (texture instanceof GPUImage) {
+            short stride = ((GPUImage) texture).getStride();
+
+            if (stride > 0) {
+                return stride;
+            }
+        }
+
+        return width;
     }
 
     public Runnable getOnDrawListener() {
@@ -71,123 +142,570 @@ public class Drawable extends XResource {
         return onDestroyListener;
     }
 
-    public void setOnDestroyListener(Callback<Drawable> onDestroyListener) {
+    public void setOnDestroyListener(
+            Callback<Drawable> onDestroyListener) {
         this.onDestroyListener = onDestroyListener;
     }
 
-    public void drawImage(short srcX, short srcY, short dstX, short dstY, short width, short height, byte depth, ByteBuffer data, short totalWidth, short totalHeight) {
-        if (depth == 1) {
-            drawBitmap(width, height, data, this.data);
-        }
-        else if (depth == 24 || depth == 32) {
-            dstX = (short)Mathf.clamp(dstX, 0, this.width-1);
-            dstY = (short)Mathf.clamp(dstY, 0, this.height-1);
-            if ((dstX + width) > this.width) width = (short)((this.width - dstX));
-            if ((dstY + height) > this.height) height = (short)((this.height - dstY));
+    private static int clampDimension(
+            int value,
+            int minimum,
+            int maximum) {
 
-            copyArea(srcX, srcY, dstX, dstY, width, height, totalWidth, this.getStride(), data, this.data);
-        }
-
-        this.data.rewind();
-        data.rewind();
-
-        texture.setNeedsUpdate(true);
-        if (onDrawListener != null) onDrawListener.run();
+        return Math.max(minimum, Math.min(value, maximum));
     }
 
-    public ByteBuffer getImage(short x, short y, short width, short height) {
-        ByteBuffer dstData = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.LITTLE_ENDIAN);
+    private void finishDrawing() {
+        if (data != null) {
+            data.rewind();
+        }
 
-        x = (short)Mathf.clamp(x, 0, this.width-1);
-        y = (short)Mathf.clamp(y, 0, this.height-1);
-        if ((x + width) > this.width) width = (short)(this.width - x);
-        if ((y + height) > this.height) height = (short)(this.height - y);
+        texture.setNeedsUpdate(true);
 
-        copyArea(x, y, (short)0, (short)0, width, height, this.getStride(), width, this.data, dstData);
+        if (onDrawListener != null) {
+            onDrawListener.run();
+        }
+    }
 
-        this.data.rewind();
-        dstData.rewind();
+    public void drawImage(
+            short srcX,
+            short srcY,
+            short dstX,
+            short dstY,
+            short imageWidth,
+            short imageHeight,
+            byte depth,
+            ByteBuffer srcData,
+            short totalWidth,
+            short totalHeight) {
+
+        if (srcData == null || imageWidth <= 0 ||
+                imageHeight <= 0) {
+            return;
+        }
+
+        synchronized (renderLock) {
+
+            if (depth == 1) {
+
+                if (srcX != 0 || srcY != 0) {
+                    return;
+                }
+
+                drawBitmap(
+                        imageWidth,
+                        imageHeight,
+                        srcData,
+                        data
+                );
+
+            } else if (depth == 24 || depth == 32) {
+
+                int dx = dstX;
+                int dy = dstY;
+                int sx = srcX;
+                int sy = srcY;
+
+                int w = imageWidth;
+                int h = imageHeight;
+
+                if (dx < 0) {
+                    sx -= dx;
+                    w += dx;
+                    dx = 0;
+                }
+
+                if (dy < 0) {
+                    sy -= dy;
+                    h += dy;
+                    dy = 0;
+                }
+
+                if (dx + w > width) {
+                    w = width - dx;
+                }
+
+                if (dy + h > height) {
+                    h = height - dy;
+                }
+
+                if (sx < 0 || sy < 0 ||
+                        sx + w > totalWidth ||
+                        sy + h > totalHeight ||
+                        w <= 0 || h <= 0) {
+                    return;
+                }
+
+                copyArea(
+                        (short) sx,
+                        (short) sy,
+                        (short) dx,
+                        (short) dy,
+                        (short) w,
+                        (short) h,
+                        totalWidth,
+                        getStride(),
+                        srcData,
+                        data
+                );
+
+            } else {
+                return;
+            }
+
+            srcData.rewind();
+            finishDrawing();
+        }
+    }
+
+    public ByteBuffer getImage(
+            short x,
+            short y,
+            short imageWidth,
+            short imageHeight) {
+
+        if (imageWidth <= 0 || imageHeight <= 0) {
+            return ByteBuffer.allocateDirect(0);
+        }
+
+        int sx = x;
+        int sy = y;
+        int w = imageWidth;
+        int h = imageHeight;
+
+        if (sx < 0) {
+            w += sx;
+            sx = 0;
+        }
+
+        if (sy < 0) {
+            h += sy;
+            sy = 0;
+        }
+
+        if (sx >= width || sy >= height ||
+                w <= 0 || h <= 0) {
+            return ByteBuffer.allocateDirect(0);
+        }
+
+        w = Math.min(w, width - sx);
+        h = Math.min(h, height - sy);
+
+        long size = (long) w * h * 4L;
+
+        if (size > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Image too large");
+        }
+
+        ByteBuffer dstData = ByteBuffer.allocateDirect((int) size)
+                .order(ByteOrder.LITTLE_ENDIAN);
+
+        synchronized (renderLock) {
+
+            copyArea(
+                    (short) sx,
+                    (short) sy,
+                    (short) 0,
+                    (short) 0,
+                    (short) w,
+                    (short) h,
+                    getStride(),
+                    (short) w,
+                    data,
+                    dstData
+            );
+
+            data.rewind();
+            dstData.rewind();
+        }
+
         return dstData;
     }
 
-    public void copyArea(short srcX, short srcY, short dstX, short dstY, short width, short height, Drawable drawable) {
-        copyArea(srcX, srcY, dstX, dstY, width, height, drawable, GraphicsContext.Function.COPY);
+    public void copyArea(
+            short srcX,
+            short srcY,
+            short dstX,
+            short dstY,
+            short copyWidth,
+            short copyHeight,
+            Drawable drawable) {
+
+        copyArea(
+                srcX,
+                srcY,
+                dstX,
+                dstY,
+                copyWidth,
+                copyHeight,
+                drawable,
+                GraphicsContext.Function.COPY
+        );
     }
 
-    public void copyArea(short srcX, short srcY, short dstX, short dstY, short width, short height, Drawable drawable, GraphicsContext.Function gcFunction) {
-        dstX = (short)Mathf.clamp(dstX, 0, this.width-1);
-        dstY = (short)Mathf.clamp(dstY, 0, this.height-1);
-        if ((dstX + width) > this.width) width = (short)(this.width - dstX);
-        if ((dstY + height) > this.height) height = (short)(this.height - dstY);
+    public void copyArea(
+            short srcX,
+            short srcY,
+            short dstX,
+            short dstY,
+            short copyWidth,
+            short copyHeight,
+            Drawable drawable,
+            GraphicsContext.Function gcFunction) {
 
-        if (gcFunction == GraphicsContext.Function.COPY) {
-            copyArea(srcX, srcY, dstX, dstY, width, height, drawable.getStride(), this.getStride(), drawable.data, this.data);
+        if (drawable == null || gcFunction == null ||
+                copyWidth <= 0 || copyHeight <= 0) {
+            return;
         }
-        else copyAreaOp(srcX, srcY, dstX, dstY, width, height, drawable.getStride(), this.getStride(), drawable.data, this.data, gcFunction.ordinal());
 
-        this.data.rewind();
-        drawable.data.rewind();
+        int sx = srcX;
+        int sy = srcY;
+        int dx = dstX;
+        int dy = dstY;
+        int w = copyWidth;
+        int h = copyHeight;
 
-        texture.setNeedsUpdate(true);
-        if (onDrawListener != null) onDrawListener.run();
+        if (sx < 0) {
+            dx -= sx;
+            w += sx;
+            sx = 0;
+        }
+
+        if (sy < 0) {
+            dy -= sy;
+            h += sy;
+            sy = 0;
+        }
+
+        if (dx < 0) {
+            sx -= dx;
+            w += dx;
+            dx = 0;
+        }
+
+        if (dy < 0) {
+            sy -= dy;
+            h += dy;
+            dy = 0;
+        }
+
+        if (sx >= drawable.width || sy >= drawable.height ||
+                dx >= width || dy >= height) {
+            return;
+        }
+
+        w = Math.min(w, drawable.width - sx);
+        w = Math.min(w, width - dx);
+
+        h = Math.min(h, drawable.height - sy);
+        h = Math.min(h, height - dy);
+
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+
+        synchronized (renderLock) {
+
+            if (drawable == this) {
+
+                if (gcFunction == GraphicsContext.Function.COPY) {
+                    copyArea(
+                            (short) sx, (short) sy,
+                            (short) dx, (short) dy,
+                            (short) w, (short) h,
+                            getStride(), getStride(),
+                            data, data
+                    );
+                } else {
+                    copyAreaOp(
+                            (short) sx, (short) sy,
+                            (short) dx, (short) dy,
+                            (short) w, (short) h,
+                            getStride(), getStride(),
+                            data, data,
+                            gcFunction.ordinal()
+                    );
+                }
+
+            } else {
+
+                synchronized (drawable.renderLock) {
+
+                    if (gcFunction == GraphicsContext.Function.COPY) {
+
+                        copyArea(
+                                (short) sx, (short) sy,
+                                (short) dx, (short) dy,
+                                (short) w, (short) h,
+                                drawable.getStride(),
+                                getStride(),
+                                drawable.data,
+                                data
+                        );
+
+                    } else {
+
+                        copyAreaOp(
+                                (short) sx, (short) sy,
+                                (short) dx, (short) dy,
+                                (short) w, (short) h,
+                                drawable.getStride(),
+                                getStride(),
+                                drawable.data,
+                                data,
+                                gcFunction.ordinal()
+                        );
+                    }
+
+                    drawable.data.rewind();
+                }
+            }
+
+            finishDrawing();
+        }
     }
 
     public void fillColor(int color) {
         fillRect(0, 0, width, height, color);
     }
 
-    public void fillRect(int x, int y, int width, int height, int color) {
-        x = (short)Mathf.clamp(x, 0, this.width-1);
-        y = (short)Mathf.clamp(y, 0, this.height-1);
-        if ((x + width) > this.width) width = (short)((this.width - x));
-        if ((y + height) > this.height) height = (short)((this.height - y));
+    public void fillRect(
+            int x,
+            int y,
+            int rectWidth,
+            int rectHeight,
+            int color) {
 
-        fillRect((short)x, (short)y, (short)width, (short)height, color, this.getStride(), this.data);
-        this.data.rewind();
+        if (rectWidth <= 0 || rectHeight <= 0) {
+            return;
+        }
 
-        texture.setNeedsUpdate(true);
-        if (onDrawListener != null) onDrawListener.run();
-    }
+        int dx = x;
+        int dy = y;
+        int w = rectWidth;
+        int h = rectHeight;
 
-    public void drawLines(int color, int lineWidth, short... points) {
-        for (int i = 2; i < points.length; i += 2) {
-            drawLine(points[i-2], points[i-1], points[i+0], points[i+1], color, (short)lineWidth);
+        if (dx < 0) {
+            w += dx;
+            dx = 0;
+        }
+
+        if (dy < 0) {
+            h += dy;
+            dy = 0;
+        }
+
+        if (dx >= width || dy >= height) {
+            return;
+        }
+
+        w = Math.min(w, width - dx);
+        h = Math.min(h, height - dy);
+
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+
+        synchronized (renderLock) {
+
+            fillRect(
+                    (short) dx,
+                    (short) dy,
+                    (short) w,
+                    (short) h,
+                    color,
+                    getStride(),
+                    data
+            );
+
+            finishDrawing();
         }
     }
 
-    public void drawLine(int x0, int y0, int x1, int y1, int color, int lineWidth) {
-        x0 = Mathf.clamp(x0, 0, width-lineWidth);
-        y0 = Mathf.clamp(y0, 0, height-lineWidth);
-        x1 = Mathf.clamp(x1, 0, width-lineWidth);
-        y1 = Mathf.clamp(y1, 0, height-lineWidth);
+    public void drawLines(int color, int lineWidth, short... points) {
 
-        drawLine((short)x0, (short)y0, (short)x1, (short)y1, color, (short)lineWidth, this.getStride(), this.data);
+        if (points == null || points.length < 4 ||
+                lineWidth <= 0) {
+            return;
+        }
 
-        this.data.rewind();
+        for (int i = 2; i + 1 < points.length; i += 2) {
 
-        texture.setNeedsUpdate(true);
-        if (onDrawListener != null) onDrawListener.run();
+            drawLine(
+                    points[i - 2],
+                    points[i - 1],
+                    points[i],
+                    points[i + 1],
+                    color,
+                    lineWidth
+            );
+        }
     }
 
-    public void drawAlphaMaskedBitmap(byte foreRed, byte foreGreen, byte foreBlue, byte backRed, byte backGreen, byte backBlue, Drawable srcDrawable, Drawable maskDrawable) {
-        drawAlphaMaskedBitmap(foreRed, foreGreen, foreBlue, backRed, backGreen, backBlue, srcDrawable.data, maskDrawable.data, this.data);
-        this.data.rewind();
+    public void drawLine(
+            int x0,
+            int y0,
+            int x1,
+            int y1,
+            int color,
+            int lineWidth) {
 
-        texture.setNeedsUpdate(true);
-        if (onDrawListener != null) onDrawListener.run();
+        if (lineWidth <= 0 || lineWidth > Short.MAX_VALUE) {
+            return;
+        }
+
+        int maxX = width - lineWidth;
+        int maxY = height - lineWidth;
+
+        if (maxX < 0 || maxY < 0) {
+            return;
+        }
+
+        x0 = clampDimension(x0, 0, maxX);
+        y0 = clampDimension(y0, 0, maxY);
+        x1 = clampDimension(x1, 0, maxX);
+        y1 = clampDimension(y1, 0, maxY);
+
+        synchronized (renderLock) {
+
+            drawLine(
+                    (short) x0,
+                    (short) y0,
+                    (short) x1,
+                    (short) y1,
+                    color,
+                    (short) lineWidth,
+                    getStride(),
+                    data
+            );
+
+            finishDrawing();
+        }
     }
 
-    private static native void drawBitmap(short width, short height, ByteBuffer srcData, ByteBuffer dstData);
+    public void drawAlphaMaskedBitmap(
+            byte foreRed,
+            byte foreGreen,
+            byte foreBlue,
+            byte backRed,
+            byte backGreen,
+            byte backBlue,
+            Drawable srcDrawable,
+            Drawable maskDrawable) {
 
-    private static native void drawAlphaMaskedBitmap(byte foreRed, byte foreGreen, byte foreBlue, byte backRed, byte backGreen, byte backBlue, ByteBuffer srcData, ByteBuffer maskData, ByteBuffer dstData);
+        if (srcDrawable == null || maskDrawable == null) {
+            return;
+        }
 
-    private static native void copyArea(short srcX, short srcY, short dstX, short dstY, short width, short height, short srcStride, short dstStride, ByteBuffer srcData, ByteBuffer dstData);
+        if (srcDrawable.width != width ||
+                srcDrawable.height != height ||
+                maskDrawable.width != width ||
+                maskDrawable.height != height) {
+            return;
+        }
 
-    private static native void copyAreaOp(short srcX, short srcY, short dstX, short dstY, short width, short height, short srcStride, short dstStride, ByteBuffer srcData, ByteBuffer dstData, int gcFunction);
+        synchronized (renderLock) {
 
-    private static native void fillRect(short x, short y, short width, short height, int color, short stride, ByteBuffer data);
+            synchronized (srcDrawable.renderLock) {
 
-    private static native void drawLine(short x0, short y0, short x1, short y1, int color, short lineWidth, short stride, ByteBuffer data);
+                synchronized (maskDrawable.renderLock) {
 
-    private static native void fromBitmap(Bitmap bitmap, ByteBuffer data);
+                    drawAlphaMaskedBitmap(
+                            foreRed,
+                            foreGreen,
+                            foreBlue,
+                            backRed,
+                            backGreen,
+                            backBlue,
+                            srcDrawable.data,
+                            maskDrawable.data,
+                            data
+                    );
+
+                    srcDrawable.data.rewind();
+                    maskDrawable.data.rewind();
+
+                    finishDrawing();
+                }
+            }
+        }
+    }
+
+    /* =====================================================
+     * JNI METHODS
+     * All native methods are static.
+     * JNI second parameter is therefore jclass.
+     * ===================================================== */
+
+    private static native void drawBitmap(
+            short width,
+            short height,
+            ByteBuffer srcData,
+            ByteBuffer dstData
+    );
+
+    private static native void drawAlphaMaskedBitmap(
+            byte foreRed,
+            byte foreGreen,
+            byte foreBlue,
+            byte backRed,
+            byte backGreen,
+            byte backBlue,
+            ByteBuffer srcData,
+            ByteBuffer maskData,
+            ByteBuffer dstData
+    );
+
+    private static native void copyArea(
+            short srcX,
+            short srcY,
+            short dstX,
+            short dstY,
+            short width,
+            short height,
+            short srcStride,
+            short dstStride,
+            ByteBuffer srcData,
+            ByteBuffer dstData
+    );
+
+    private static native void copyAreaOp(
+            short srcX,
+            short srcY,
+            short dstX,
+            short dstY,
+            short width,
+            short height,
+            short srcStride,
+            short dstStride,
+            ByteBuffer srcData,
+            ByteBuffer dstData,
+            int gcFunction
+    );
+
+    private static native void fillRect(
+            short x,
+            short y,
+            short width,
+            short height,
+            int color,
+            short stride,
+            ByteBuffer data
+    );
+
+    private static native void drawLine(
+            short x0,
+            short y0,
+            short x1,
+            short y1,
+            int color,
+            short lineWidth,
+            short stride,
+            ByteBuffer data
+    );
+
+    private static native void fromBitmap(
+            Bitmap bitmap,
+            ByteBuffer data
+    );
 }
