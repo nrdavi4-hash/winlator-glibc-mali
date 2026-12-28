@@ -1,7 +1,9 @@
+
 package com.winlator.core;
 
 import android.content.Context;
 import android.net.Uri;
+import android.util.Log;
 
 import org.apache.commons.compress.archivers.ArchiveInputStream;
 import org.apache.commons.compress.archivers.ArchiveOutputStream;
@@ -25,171 +27,560 @@ import java.io.InputStream;
 import java.io.OutputStream;
 
 public abstract class TarCompressorUtils {
-    public enum Type {XZ, ZSTD}
+    private static final String TAG = "TarCompressorUtils";
 
-    private static void addFile(ArchiveOutputStream tar, File file, String entryName) {
-        try {
-            tar.putArchiveEntry(tar.createArchiveEntry(file, entryName));
-            try (BufferedInputStream inStream = new BufferedInputStream(new FileInputStream(file), StreamUtils.BUFFER_SIZE)) {
-                StreamUtils.copy(inStream, tar);
-            }
-            tar.closeArchiveEntry();
-        }
-        catch (Exception e) {}
+    public enum Type {
+        XZ,
+        ZSTD
     }
 
-    private static void addLinkFile(ArchiveOutputStream tar, File file, String entryName) {
+    private static void addFile(
+            ArchiveOutputStream tar,
+            File file,
+            String entryName
+    ) {
         try {
-            TarArchiveEntry entry = new TarArchiveEntry(entryName, TarConstants.LF_SYMLINK);
+            tar.putArchiveEntry(tar.createArchiveEntry(file, entryName));
+
+            try (BufferedInputStream inStream =
+                         new BufferedInputStream(
+                                 new FileInputStream(file),
+                                 StreamUtils.BUFFER_SIZE
+                         )) {
+                StreamUtils.copy(inStream, tar);
+            }
+
+            tar.closeArchiveEntry();
+        }
+        catch (Exception e) {
+            Log.e(TAG, "Erro ao adicionar arquivo: " + file, e);
+        }
+    }
+
+    private static void addLinkFile(
+            ArchiveOutputStream tar,
+            File file,
+            String entryName
+    ) {
+        try {
+            TarArchiveEntry entry = new TarArchiveEntry(
+                    entryName,
+                    TarConstants.LF_SYMLINK
+            );
+
             entry.setLinkName(FileUtils.readSymlink(file));
+
             tar.putArchiveEntry(entry);
             tar.closeArchiveEntry();
         }
-        catch (Exception e) {}
-    }
-
-    private static void addDirectory(ArchiveOutputStream tar, File folder, String basePath) throws IOException {
-        File[] files = folder.listFiles();
-        if (files == null) return;
-        for (File file : files) {
-            if (FileUtils.isSymlink(file)) {
-                addLinkFile(tar, file, basePath+file.getName());
-            }
-            else if (file.isDirectory()) {
-                String entryName = basePath+file.getName() + "/";
-                tar.putArchiveEntry(tar.createArchiveEntry(folder, entryName));
-                tar.closeArchiveEntry();
-                addDirectory(tar, file, entryName);
-            }
-            else addFile(tar, file, basePath+file.getName());
+        catch (Exception e) {
+            Log.e(TAG, "Erro ao adicionar link: " + file, e);
         }
     }
 
-    public static void compress(Type type, File file, File destination) {
+    private static void addDirectory(
+            ArchiveOutputStream tar,
+            File folder,
+            String basePath
+    ) throws IOException {
+
+        File[] files = folder.listFiles();
+
+        if (files == null) return;
+
+        for (File file : files) {
+            if (FileUtils.isSymlink(file)) {
+                addLinkFile(
+                        tar,
+                        file,
+                        basePath + file.getName()
+                );
+            }
+            else if (file.isDirectory()) {
+                String entryName = basePath + file.getName() + "/";
+
+                tar.putArchiveEntry(
+                        tar.createArchiveEntry(folder, entryName)
+                );
+
+                tar.closeArchiveEntry();
+
+                addDirectory(tar, file, entryName);
+            }
+            else {
+                addFile(
+                        tar,
+                        file,
+                        basePath + file.getName()
+                );
+            }
+        }
+    }
+
+    public static void compress(
+            Type type,
+            File file,
+            File destination
+    ) {
         compress(type, file, destination, 3);
     }
 
-    public static void compress(Type type, File file, File destination, int level) {
-        compress(type, new File[]{file}, destination, level);
+    public static void compress(
+            Type type,
+            File file,
+            File destination,
+            int level
+    ) {
+        compress(
+                type,
+                new File[]{file},
+                destination,
+                level
+        );
     }
 
-    public static void compress(Type type, File[] files, File destination, int level) {
-        try (OutputStream outStream = getCompressorOutputStream(type, destination, level);
-             TarArchiveOutputStream tar = new TarArchiveOutputStream(outStream)) {
-            tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_GNU);
+    public static void compress(
+            Type type,
+            File[] files,
+            File destination,
+            int level
+    ) {
+        try (
+                OutputStream outStream =
+                        getCompressorOutputStream(
+                                type,
+                                destination,
+                                level
+                        );
+
+                TarArchiveOutputStream tar =
+                        new TarArchiveOutputStream(outStream)
+        ) {
+            tar.setLongFileMode(
+                    TarArchiveOutputStream.LONGFILE_GNU
+            );
+
             for (File file : files) {
+                if (file == null || !file.exists()) {
+                    Log.e(TAG, "Arquivo inexistente: " + file);
+                    continue;
+                }
+
                 if (FileUtils.isSymlink(file)) {
-                    addLinkFile(tar, file, file.getName());
+                    addLinkFile(
+                            tar,
+                            file,
+                            file.getName()
+                    );
                 }
                 else if (file.isDirectory()) {
                     String basePath = file.getName() + "/";
-                    tar.putArchiveEntry(tar.createArchiveEntry(file, basePath));
+
+                    tar.putArchiveEntry(
+                            tar.createArchiveEntry(file, basePath)
+                    );
+
                     tar.closeArchiveEntry();
-                    addDirectory(tar, file, basePath);
-                }
-                else addFile(tar, file, file.getName());
-            }
-            tar.finish();
-        }
-        catch (IOException e) {}
-    }
 
-    public static boolean extract(Type type, Context context, String assetFile, File destination) {
-        return extract(type, context, assetFile, destination, null);
-    }
-
-    public static boolean extract(Type type, Context context, String assetFile, File destination, OnExtractFileListener onExtractFileListener) {
-        try {
-            return extract(type, context.getAssets().open(assetFile), destination, onExtractFileListener);
-        }
-        catch (IOException e) {
-            return false;
-        }
-    }
-
-    public static boolean extract(Type type, Context context, Uri source, File destination) {
-        return extract(type, context, source, destination, null);
-    }
-
-    public static boolean extract(Type type, Context context, Uri source, File destination, OnExtractFileListener onExtractFileListener) {
-        if (source == null) return false;
-        try {
-            return extract(type, context.getContentResolver().openInputStream(source), destination, onExtractFileListener);
-        }
-        catch (FileNotFoundException e) {
-            return false;
-        }
-    }
-
-    public static boolean extract(Type type, File source, File destination) {
-        return extract(type, source, destination, null);
-    }
-
-    public static boolean extract(Type type, File source, File destination, OnExtractFileListener onExtractFileListener) {
-        if (source == null || !source.isFile()) return false;
-        try {
-            return extract(type, new BufferedInputStream(new FileInputStream(source), StreamUtils.BUFFER_SIZE), destination, onExtractFileListener);
-        }
-        catch (FileNotFoundException e) {
-            return false;
-        }
-    }
-
-    private static boolean extract(Type type, InputStream source, File destination, OnExtractFileListener onExtractFileListener) {
-        if (source == null) return false;
-        try (InputStream inStream = getCompressorInputStream(type, source);
-             ArchiveInputStream tar = new TarArchiveInputStream(inStream)) {
-            TarArchiveEntry entry;
-            while ((entry = (TarArchiveEntry)tar.getNextEntry()) != null) {
-                if (!tar.canReadEntryData(entry)) continue;
-                File file = new File(destination, entry.getName());
-
-                if (onExtractFileListener != null) {
-                    file = onExtractFileListener.onExtractFile(file, entry.getSize());
-                    if (file == null) continue;
-                }
-
-                if (entry.isDirectory()) {
-                    if (!file.isDirectory()) file.mkdirs();
+                    addDirectory(
+                            tar,
+                            file,
+                            basePath
+                    );
                 }
                 else {
-                    if (entry.isSymbolicLink()) {
-                        FileUtils.symlink(entry.getLinkName(), file.getAbsolutePath());
-                    }
-                    else {
-                        try (BufferedOutputStream outStream = new BufferedOutputStream(new FileOutputStream(file), StreamUtils.BUFFER_SIZE)) {
-                            if (!StreamUtils.copy(tar, outStream)) return false;
-                        }
-                    }
+                    addFile(
+                            tar,
+                            file,
+                            file.getName()
+                    );
                 }
-
-                FileUtils.chmod(file, 0771);
             }
-            return true;
+
+            tar.finish();
         }
         catch (IOException e) {
-            e.printStackTrace();
+            Log.e(TAG, "Erro durante compressão", e);
+        }
+    }
+
+    public static boolean extract(
+            Type type,
+            Context context,
+            String assetFile,
+            File destination
+    ) {
+        return extract(
+                type,
+                context,
+                assetFile,
+                destination,
+                null
+        );
+    }
+
+    public static boolean extract(
+            Type type,
+            Context context,
+            String assetFile,
+            File destination,
+            OnExtractFileListener listener
+    ) {
+        if (context == null || assetFile == null) {
+            Log.e(TAG, "Context ou asset inválido");
+            return false;
+        }
+
+        try {
+            InputStream source =
+                    context.getAssets().open(assetFile);
+
+            return extract(
+                    type,
+                    source,
+                    destination,
+                    listener
+            );
+        }
+        catch (IOException e) {
+            Log.e(
+                    TAG,
+                    "Não foi possível abrir o asset: " + assetFile,
+                    e
+            );
+
             return false;
         }
     }
 
-    private static InputStream getCompressorInputStream(Type type, InputStream source) throws IOException {
+    public static boolean extract(
+            Type type,
+            Context context,
+            Uri source,
+            File destination
+    ) {
+        return extract(
+                type,
+                context,
+                source,
+                destination,
+                null
+        );
+    }
+
+    public static boolean extract(
+            Type type,
+            Context context,
+            Uri source,
+            File destination,
+            OnExtractFileListener listener
+    ) {
+        if (context == null || source == null) {
+            Log.e(TAG, "URI ou Context inválido");
+            return false;
+        }
+
+        try {
+            InputStream input =
+                    context.getContentResolver()
+                            .openInputStream(source);
+
+            if (input == null) {
+                Log.e(TAG, "InputStream da URI está vazio");
+                return false;
+            }
+
+            return extract(
+                    type,
+                    input,
+                    destination,
+                    listener
+            );
+        }
+        catch (Exception e) {
+            Log.e(TAG, "Erro ao abrir URI", e);
+            return false;
+        }
+    }
+
+    public static boolean extract(
+            Type type,
+            File source,
+            File destination
+    ) {
+        return extract(
+                type,
+                source,
+                destination,
+                null
+        );
+    }
+
+    public static boolean extract(
+            Type type,
+            File source,
+            File destination,
+            OnExtractFileListener listener
+    ) {
+        if (source == null || !source.isFile()) {
+            Log.e(TAG, "Arquivo de origem inexistente: " + source);
+            return false;
+        }
+
+        try {
+            InputStream input =
+                    new BufferedInputStream(
+                            new FileInputStream(source),
+                            StreamUtils.BUFFER_SIZE
+                    );
+
+            return extract(
+                    type,
+                    input,
+                    destination,
+                    listener
+            );
+        }
+        catch (IOException e) {
+            Log.e(TAG, "Erro ao abrir arquivo de origem", e);
+            return false;
+        }
+    }
+
+    private static boolean isInsideDestination(
+            File destination,
+            File output
+    ) throws IOException {
+
+        String rootPath =
+                destination.getCanonicalPath();
+
+        String outputPath =
+                output.getCanonicalPath();
+
+        return outputPath.equals(rootPath)
+                || outputPath.startsWith(
+                        rootPath + File.separator
+                );
+    }
+
+    private static boolean extract(
+            Type type,
+            InputStream source,
+            File destination,
+            OnExtractFileListener listener
+    ) {
+        if (source == null || destination == null) {
+            Log.e(TAG, "Origem ou destino inválido");
+            return false;
+        }
+
+        if (type == null) {
+            Log.e(TAG, "Tipo de compressão inválido");
+            return false;
+        }
+
+        try {
+            if (!destination.exists()
+                    && !destination.mkdirs()) {
+                Log.e(TAG, "Não foi possível criar destino");
+                return false;
+            }
+
+            if (!destination.isDirectory()) {
+                Log.e(TAG, "Destino não é um diretório");
+                return false;
+            }
+
+            try (
+                    InputStream rawStream = source;
+
+                    InputStream compressedStream =
+                            getCompressorInputStream(
+                                    type,
+                                    rawStream
+                            );
+
+                    ArchiveInputStream archiveStream =
+                            new TarArchiveInputStream(
+                                    compressedStream
+                            )
+            ) {
+                TarArchiveInputStream tar =
+                        (TarArchiveInputStream) archiveStream;
+
+                TarArchiveEntry entry;
+
+                while ((entry = tar.getNextTarEntry()) != null) {
+
+                    if (!tar.canReadEntryData(entry)) {
+                        Log.e(
+                                TAG,
+                                "Entrada TAR ilegível: "
+                                        + entry.getName()
+                        );
+
+                        return false;
+                    }
+
+                    File output =
+                            new File(
+                                    destination,
+                                    entry.getName()
+                            );
+
+                    if (!isInsideDestination(
+                            destination,
+                            output
+                    )) {
+                        Log.e(
+                                TAG,
+                                "Caminho TAR inválido: "
+                                        + entry.getName()
+                        );
+
+                        return false;
+                    }
+
+                    if (listener != null) {
+                        output = listener.onExtractFile(
+                                output,
+                                entry.getSize()
+                        );
+
+                        if (output == null) {
+                            continue;
+                        }
+
+                        if (!isInsideDestination(
+                                destination,
+                                output
+                        )) {
+                            Log.e(
+                                    TAG,
+                                    "Listener retornou caminho inválido"
+                            );
+
+                            return false;
+                        }
+                    }
+
+                    if (entry.isDirectory()) {
+                        if (!output.exists()
+                                && !output.mkdirs()) {
+                            Log.e(
+                                    TAG,
+                                    "Falha ao criar diretório: "
+                                            + output
+                            );
+
+                            return false;
+                        }
+                    }
+                    else {
+                        File parent = output.getParentFile();
+
+                        if (parent != null
+                                && !parent.exists()
+                                && !parent.mkdirs()) {
+                            Log.e(
+                                    TAG,
+                                    "Falha ao criar diretório pai: "
+                                            + parent
+                            );
+
+                            return false;
+                        }
+
+                        if (entry.isSymbolicLink()) {
+                            FileUtils.symlink(
+                                    entry.getLinkName(),
+                                    output.getAbsolutePath()
+                            );
+                        }
+                        else {
+                            try (
+                                    BufferedOutputStream outStream =
+                                            new BufferedOutputStream(
+                                                    new FileOutputStream(output),
+                                                    StreamUtils.BUFFER_SIZE
+                                            )
+                            ) {
+                                if (!StreamUtils.copy(
+                                        tar,
+                                        outStream
+                                )) {
+                                    Log.e(
+                                            TAG,
+                                            "Falha ao gravar: " + output
+                                    );
+
+                                    return false;
+                                }
+
+                                outStream.flush();
+                            }
+                        }
+                    }
+
+                    FileUtils.chmod(output, 0771);
+                }
+
+                return true;
+            }
+        }
+        catch (Exception e) {
+            Log.e(TAG, "Falha durante extração TAR/XZ/ZSTD", e);
+            return false;
+        }
+    }
+
+    private static InputStream getCompressorInputStream(
+            Type type,
+            InputStream source
+    ) throws IOException {
+
         if (type == Type.XZ) {
             return new XZCompressorInputStream(source);
         }
-        else if (type == Type.ZSTD) {
+
+        if (type == Type.ZSTD) {
             return new ZstdCompressorInputStream(source);
         }
-        return null;
+
+        throw new IOException(
+                "Tipo de compressão não suportado: " + type
+        );
     }
 
-    private static OutputStream getCompressorOutputStream(Type type, File destination, int level) throws IOException {
+    private static OutputStream getCompressorOutputStream(
+            Type type,
+            File destination,
+            int level
+    ) throws IOException {
+
         if (type == Type.XZ) {
-            return new XZCompressorOutputStream(new BufferedOutputStream(new FileOutputStream(destination), StreamUtils.BUFFER_SIZE), level);
+            return new XZCompressorOutputStream(
+                    new BufferedOutputStream(
+                            new FileOutputStream(destination),
+                            StreamUtils.BUFFER_SIZE
+                    ),
+                    level
+            );
         }
-        else if (type == Type.ZSTD) {
-            return new ZstdCompressorOutputStream(new BufferedOutputStream(new FileOutputStream(destination), StreamUtils.BUFFER_SIZE), level);
+
+        if (type == Type.ZSTD) {
+            return new ZstdCompressorOutputStream(
+                    new BufferedOutputStream(
+                            new FileOutputStream(destination),
+                            StreamUtils.BUFFER_SIZE
+                    ),
+                    level
+            );
         }
-        return null;
+
+        throw new IOException(
+                "Tipo de compressão não suportado: " + type
+        );
     }
 }
